@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:functions": "npx --yes deno@2 run --node-modules-dir=none --allow-net --allow-env --allow-read --env-file=supabase/functions/.env.local --watch supabase/functions/optimize-schedule/index.ts",
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview"

@@ -27,3 +27,6 @@ dist-ssr
 
 # Supabase CLI local state
 supabase/.temp/
+
+# Written by Deno when running the AI function locally (npm run dev:functions)
+deno.lock

@@ -70,11 +70,40 @@ supabase functions deploy optimize-schedule
 
 You can also set `OPENROUTER_MODEL` to choose a different model. The default is `anthropic/claude-sonnet-5.5`. Redeploy the function whenever `supabase/functions/optimize-schedule/index.ts` changes, because pushing to GitHub doesn't update it.
 
+### Test the AI optimizer locally
+
+You can run your changed function on your own machine before deploying it. It still uses the real Supabase project and your real data. This doesn't need Docker or a Deno install; `npx` downloads Deno the first time.
+
+1. Create `supabase/functions/.env.local` (git ignores it):
+
+   ```
+   SUPABASE_URL=<same as VITE_SUPABASE_URL>
+   SUPABASE_ANON_KEY=<same as VITE_SUPABASE_ANON_KEY>
+   OPENROUTER_API_KEY=<your-openrouter-key>
+   # OPENROUTER_MODEL=anthropic/claude-haiku-5.5
+   ```
+
+2. Create `.env.development.local` so the dev app calls the local function instead of the deployed one:
+
+   ```
+   VITE_FUNCTIONS_URL=http://localhost:8000/
+   ```
+
+3. Run the function and the app in two terminals:
+
+   ```bash
+   npm run dev:functions   # restarts when index.ts changes
+   npm run dev
+   ```
+
+Delete `.env.development.local` (and restart `npm run dev`) to go back to the deployed function. Production builds always use the deployed one.
+
 ## Scripts
 
 | Command | What it does |
 |---|---|
 | `npm run dev` | Start the dev server on port 3000 |
+| `npm run dev:functions` | Run the AI optimizer function locally on port 8000 (see "Test the AI optimizer locally") |
 | `npm run build` | Type-check and build for production into `dist/` |
 | `npm run preview` | Serve the production build locally |
 | `npm run lint` | Run oxlint |
@@ -112,9 +141,10 @@ To add a shadcn/ui component: `npx shadcn@latest add <component>`
    - unfinished assignments and work tasks due in the next 14 days, or overdue by up to 7 days
 3. It asks the LLM for a schedule with two kinds of blocks:
    - **Weekly blocks** repeat every week: classes, shifts, study time, workouts, personal activities and goals. Classes and shifts keep their real times.
-   - **One-time blocks** have a `date` and are prep sessions before an assignment or work task is due. They appear only in the week that contains that date.
-4. The function checks the answer before returning it. It drops any block with a bad day, time, category or date, and any non-fixed block that lands in a blocked hour.
+   - **One-time blocks** have a `date` and are prep sessions before an assignment or work task is due. Each one stores the `assignment_id` or `work_task_id` it's for. They appear only in the week that contains that date.
+4. The function checks the answer before returning it. It drops any block with a bad day, time or category; any one-time block with a bad date (past, more than 14 days out, after the item is due, or on the wrong weekday) or that isn't tied to a real assignment or task; and any non-fixed block that lands in a blocked hour. If more than a quarter of the blocks are dropped, it asks the LLM once more (if the first answer took under a minute) and keeps the better answer. The page tells the user how many blocks were left out and why.
 5. The user can save the plan. There's one saved plan per user, in `saved_schedules`.
+6. The Schedule page hides prep blocks whose date has passed, or whose assignment or work task is done or deleted, so a saved plan doesn't need to be re-optimized for that.
 
 ## Data model
 

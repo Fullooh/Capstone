@@ -34,11 +34,43 @@ const sourceStyles: Record<Source, { label: string; className: string; href: str
 const gridColumns = { gridTemplateColumns: "72px repeat(7, minmax(0, 1fr))" };
 
 // What the optimize-schedule Edge Function returns. A block with `date` (YYYY-MM-DD) is
-// one-time prep for an assignment or work task; without it, the block repeats every week.
+// one-time prep for the assignment or work task in `assignment_id` / `work_task_id`;
+// without it, the block repeats every week. Plans saved before the ids were added have
+// dated blocks with no id.
 type AiPlan = {
   summary: string;
-  blocks: { day: string; start: string; end: string; title: string; category: Source; date?: string }[];
+  blocks: {
+    day: string;
+    start: string;
+    end: string;
+    title: string;
+    category: Source;
+    date?: string;
+    assignment_id?: string;
+    work_task_id?: string;
+  }[];
+  // How many suggested blocks the function left out, per reason. Only on a fresh plan.
+  dropped?: Partial<Record<DropReason, number>>;
 };
+
+type DropReason = "blocked" | "bad_date" | "unlinked" | "unreadable";
+
+const dropLabels: Record<DropReason, string> = {
+  blocked: "in blocked time",
+  bad_date: "with a bad date",
+  unlinked: "not tied to an assignment or task",
+  unreadable: "unreadable",
+};
+
+// e.g. "3 suggested blocks broke your rules and were left out (2 in blocked time, 1 with a bad date)."
+function describeDropped(dropped: AiPlan["dropped"]) {
+  const parts = (Object.keys(dropLabels) as DropReason[])
+    .filter((reason) => dropped?.[reason])
+    .map((reason) => `${dropped![reason]} ${dropLabels[reason]}`);
+  const total = (Object.values(dropped ?? {}) as number[]).reduce((sum, n) => sum + n, 0);
+  if (!total) return null;
+  return `${total} suggested block${total === 1 ? "" : "s"} broke your rules and ${total === 1 ? "was" : "were"} left out (${parts.join(", ")}).`;
+}
 
 type Deadline = { id: number; goal: string; priority: string | null; deadline: string };
 
@@ -49,6 +81,9 @@ function formatHours(hours: number) {
 export function SchedulePage() {
   const [items, setItems] = useState<ScheduleItem[]>([]);
   const [deadlines, setDeadlines] = useState<Deadline[]>([]);
+  // Ids of assignments and work tasks that aren't done yet. Prep blocks for anything else
+  // (finished or deleted) are hidden.
+  const [openWork, setOpenWork] = useState<Set<string>>(new Set());
   const [studyTarget, setStudyTarget] = useState(0);
   const [loading, setLoading] = useState(true);
   const [aiPlan, setAiPlan] = useState<AiPlan | null>(null);
@@ -67,7 +102,7 @@ export function SchedulePage() {
 
   // RLS only returns the logged-in user's rows, so no user filter is needed here.
   async function loadSchedule() {
-    const [classes, work, workouts, personal, goals, blockedRows, saved] = await Promise.all([
+    const [classes, work, workouts, personal, goals, blockedRows, saved, openAssignments, openTasks] = await Promise.all([
       supabase.from("subjects").select("id, name, class_days, start_time, end_time, study_hours"),
       supabase.from("work_info").select("id, job, work_days, start_time, end_time"),
       supabase.from("workouts").select("id, workout_type, preferred_day, preferred_time"),
@@ -75,6 +110,8 @@ export function SchedulePage() {
       supabase.from("goals").select("id, goal, priority, deadline").not("deadline", "is", null),
       supabase.from("blocked_times").select("day, hour"),
       supabase.from("saved_schedules").select("summary, blocks").maybeSingle(),
+      supabase.from("assignments").select("id").eq("completed", false),
+      supabase.from("work_tasks").select("id").eq("done", false),
     ]);
 
     const error =
@@ -84,7 +121,9 @@ export function SchedulePage() {
       personal.error ??
       goals.error ??
       blockedRows.error ??
-      saved.error;
+      saved.error ??
+      openAssignments.error ??
+      openTasks.error;
     if (error) {
       toast.error("Couldn't load schedule", { description: error.message });
       setLoading(false);
@@ -92,6 +131,7 @@ export function SchedulePage() {
     }
 
     setBlocked(new Set((blockedRows.data ?? []).map((row) => `${days.indexOf(row.day)}-${row.hour}`)));
+    setOpenWork(new Set([...(openAssignments.data ?? []), ...(openTasks.data ?? [])].map((row) => row.id)));
 
     // A saved AI schedule is what the user picked, so open on it.
     if (saved.data) {
@@ -239,7 +279,8 @@ export function SchedulePage() {
   const weekStart = addDays(startOfWeek(now), weekOffset * 7);
   const weekDates = days.map((_, d) => addDays(weekStart, d));
   const weekKeys = weekDates.map(toDateKey);
-  const todayIndex = weekKeys.indexOf(toDateKey(now));
+  const todayKey = toDateKey(now);
+  const todayIndex = weekKeys.indexOf(todayKey);
   const nowHour = now.getHours() + now.getMinutes() / 60;
   const weekLabel = `${weekDates[0].toLocaleDateString(undefined, { month: "short", day: "numeric" })} – ${weekDates[6].toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`;
 
@@ -254,6 +295,11 @@ export function SchedulePage() {
 
   if (showAi && aiPlan) {
     aiPlan.blocks.forEach((block, i) => {
+      // Prep for a day that's already gone, or for work that's done (or deleted), is no longer useful.
+      if (block.date && block.date < todayKey) return;
+      const prepFor = block.assignment_id ?? block.work_task_id;
+      if (prepFor && !openWork.has(prepFor)) return;
+
       // One-time blocks only show in the week that contains their date.
       const d = block.date ? weekKeys.indexOf(block.date) : days.indexOf(block.day);
       const start = toHours(block.start)!;
@@ -360,6 +406,11 @@ export function SchedulePage() {
             {planSaved ? "Your saved schedule" : "AI-optimized schedule"}
           </p>
           <p className="mt-1 text-muted-foreground">{aiPlan.summary}</p>
+          {!planSaved && describeDropped(aiPlan.dropped) && (
+            <p className="mt-2 text-amber-800">
+              {describeDropped(aiPlan.dropped)} Re-optimize to try again.
+            </p>
+          )}
           <p className="mt-2 text-xs text-muted-foreground">
             {planSaved
               ? "Saved. It won't update on its own if you change your classes or work, so re-optimize and save again after big changes."

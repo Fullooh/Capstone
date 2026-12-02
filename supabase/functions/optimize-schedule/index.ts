@@ -14,6 +14,11 @@ const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const planDays = 14;
 // Overdue items older than this are probably abandoned, so leave them out.
 const overdueDays = 7;
+// Ask the AI a second time if more than this share of its blocks had to be dropped...
+const maxDropShare = 0.25;
+// ...but only if the first answer came back quickly enough that two calls fit in the
+// Edge Function's time limit.
+const retryCutoffMs = 60_000;
 
 // The page calls this straight from the browser, so CORS headers are needed.
 const corsHeaders = {
@@ -28,9 +33,35 @@ function json(body: unknown, status = 200) {
   });
 }
 
-// A block with `date` happens once (prep for an assignment or work task); without it, it repeats every week.
-type Block = { day: string; start: string; end: string; title: string; category: string; date?: string };
+// A block with `date` happens once: prep for the assignment or work task named by
+// `assignment_id` / `work_task_id`, so the page can hide it once that item is done.
+// Without `date`, the block repeats every week.
+type Block = {
+  day: string;
+  start: string;
+  end: string;
+  title: string;
+  category: string;
+  date?: string;
+  assignment_id?: string;
+  work_task_id?: string;
+};
 type BlockedRange = { day: string; start: number; end: number };
+
+// The AI refers to assignments / work tasks by short refs ("A1", "T2") instead of copying
+// UUIDs, which models sometimes get wrong. This is what each ref points to.
+type PrepTarget = { field: "assignment_id" | "work_task_id"; id: string; due: string };
+
+// Why blocks were dropped, counted per reason and shown to the user as a warning.
+type Dropped = { unreadable: number; bad_date: number; unlinked: number; blocked: number };
+type Attempt = { summary: string; blocks: Block[]; dropped: Dropped; droppedTotal: number };
+
+type PlanContext = {
+  today: string;
+  lastDay: string;
+  targets: Map<string, PrepTarget>;
+  blocked: BlockedRange[];
+};
 
 // Date math on "YYYY-MM-DD" keys in UTC, so the server's own time zone never matters.
 function parseDateKey(key: unknown): Date | null {
@@ -72,31 +103,90 @@ function mergeBlocked(rows: { day: string; hour: number }[]): BlockedRange[] {
   return ranges;
 }
 
-// Keep only blocks the Schedule page can draw, so a sloppy AI answer can't break the grid.
-// A dated block must fall between today and the end of the plan window, on its own weekday.
-function cleanBlocks(blocks: unknown, today: string, lastDay: string): Block[] {
-  if (!Array.isArray(blocks)) return [];
-  return blocks
-    .filter(
-      (b) =>
-        b &&
-        days.includes(b.day) &&
-        timePattern.test(b.start) &&
-        timePattern.test(b.end) &&
-        b.start < b.end &&
-        typeof b.title === "string" &&
-        categories.includes(b.category) &&
-        (b.date == null ||
-          (parseDateKey(b.date) !== null && b.date >= today && b.date <= lastDay && weekdayOf(b.date) === b.day)),
-    )
-    .map((b) => ({
-      day: b.day,
-      start: b.start,
-      end: b.end,
-      title: b.title,
-      category: b.category,
-      ...(b.date ? { date: b.date } : {}),
-    }));
+// Keep only blocks the Schedule page can draw and that follow the user's rules, so a sloppy
+// AI answer can't break the grid. Counts why each other block was dropped.
+// - A dated block must name a known assignment / work task ("for"), fall between today and
+//   the end of the plan window on its own weekday, and not come after the item is due
+//   (overdue items can be prepped any day in the window).
+// - Weekly classes and work shifts are fixed by the user; anything else in a blocked hour
+//   (including one-time work-task prep) is dropped.
+function checkBlocks(raw: unknown, ctx: PlanContext): { blocks: Block[]; dropped: Dropped } {
+  const blocks: Block[] = [];
+  const dropped: Dropped = { unreadable: 0, bad_date: 0, unlinked: 0, blocked: 0 };
+  if (!Array.isArray(raw)) return { blocks, dropped };
+
+  for (const b of raw) {
+    if (
+      !b ||
+      !days.includes(b.day) ||
+      !timePattern.test(b.start) ||
+      !timePattern.test(b.end) ||
+      b.start >= b.end ||
+      typeof b.title !== "string" ||
+      !categories.includes(b.category)
+    ) {
+      dropped.unreadable++;
+      continue;
+    }
+    const block: Block = { day: b.day, start: b.start, end: b.end, title: b.title, category: b.category };
+
+    if (b.date != null) {
+      const target = typeof b.for === "string" ? ctx.targets.get(b.for) : undefined;
+      if (!target) {
+        dropped.unlinked++;
+        continue;
+      }
+      const overdue = target.due < ctx.today;
+      if (
+        parseDateKey(b.date) === null ||
+        b.date < ctx.today ||
+        b.date > ctx.lastDay ||
+        weekdayOf(b.date) !== b.day ||
+        (!overdue && b.date > target.due)
+      ) {
+        dropped.bad_date++;
+        continue;
+      }
+      block.date = b.date;
+      block[target.field] = target.id;
+    }
+
+    const fixed = !block.date && (block.category === "class" || block.category === "work");
+    const inBlockedTime = ctx.blocked.some(
+      (r) => r.day === block.day && toHours(block.start) < r.end && toHours(block.end) > r.start,
+    );
+    if (!fixed && inBlockedTime) {
+      dropped.blocked++;
+      continue;
+    }
+    blocks.push(block);
+  }
+  return { blocks, dropped };
+}
+
+// One call to the LLM. `failed` means the request itself failed (no point retrying);
+// `plan` is undefined when the reply wasn't readable JSON.
+async function askAi(apiKey: string, prompt: string): Promise<{ failed?: string; plan?: Record<string, unknown> }> {
+  const aiResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: Deno.env.get("OPENROUTER_MODEL") ?? "anthropic/claude-sonnet-5.5",
+      messages: [{ role: "user", content: prompt }],
+      response_format: { type: "json_object" },
+    }),
+  });
+  if (!aiResponse.ok) return { failed: `AI request failed: ${await aiResponse.text()}` };
+
+  const completion = await aiResponse.json();
+  const content: string = completion.choices?.[0]?.message?.content ?? "";
+
+  // Some models wrap JSON in ```json fences, so grab the outermost object.
+  try {
+    return { plan: JSON.parse(content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1)) };
+  } catch {
+    return {};
+  }
 }
 
 Deno.serve(async (req) => {
@@ -121,6 +211,8 @@ Deno.serve(async (req) => {
   const lastDay = addDaysKey(today, planDays - 1);
   const oldestDue = addDaysKey(today, -overdueDays);
 
+  const started = Date.now();
+
   const [classes, work, workouts, personal, goals, blockedRows, assignments, workTasks] = await Promise.all([
     supabase.from("subjects").select("name, difficulty, study_hours, class_days, start_time, end_time"),
     supabase.from("work_info").select("job, work_days, start_time, end_time, priority"),
@@ -131,14 +223,14 @@ Deno.serve(async (req) => {
     // Unfinished assignments / work tasks due soon (or recently overdue), with their class / job name.
     supabase
       .from("assignments")
-      .select("title, due_date, priority, subjects(name)")
+      .select("id, title, due_date, priority, subjects(name)")
       .eq("completed", false)
       .gte("due_date", oldestDue)
       .lte("due_date", lastDay)
       .order("due_date"),
     supabase
       .from("work_tasks")
-      .select("title, due, priority, work_info(job)")
+      .select("id, title, due, priority, work_info(job)")
       .eq("done", false)
       .gte("due", oldestDue)
       .lte("due", lastDay)
@@ -167,24 +259,36 @@ Deno.serve(async (req) => {
     ? blocked.map((r) => `${r.day} ${toTime(r.start)}-${toTime(r.end)}`).join("\n")
     : "None";
 
+  // Short refs the AI uses to say which item a prep block is for.
+  const targets = new Map<string, PrepTarget>();
   const userInfo = {
     classes: classes.data,
     work: work.data,
     workouts: workouts.data,
     personal_activities: personal.data,
     goals: goals.data,
-    assignments: (assignments.data ?? []).map((a) => ({
-      class: embedded(a.subjects, "name"),
-      title: a.title,
-      priority: a.priority,
-      due: describeDue(today, a.due_date),
-    })),
-    work_tasks: (workTasks.data ?? []).map((t) => ({
-      job: embedded(t.work_info, "job"),
-      title: t.title,
-      priority: t.priority,
-      due: describeDue(today, t.due),
-    })),
+    assignments: (assignments.data ?? []).map((a, i) => {
+      const ref = `A${i + 1}`;
+      targets.set(ref, { field: "assignment_id", id: a.id, due: a.due_date });
+      return {
+        ref,
+        class: embedded(a.subjects, "name"),
+        title: a.title,
+        priority: a.priority,
+        due: describeDue(today, a.due_date),
+      };
+    }),
+    work_tasks: (workTasks.data ?? []).map((t, i) => {
+      const ref = `T${i + 1}`;
+      targets.set(ref, { field: "work_task_id", id: t.id, due: t.due });
+      return {
+        ref,
+        job: embedded(t.work_info, "job"),
+        title: t.title,
+        priority: t.priority,
+        due: describeDue(today, t.due),
+      };
+    }),
   };
 
   const prompt = `You are a scheduling assistant. Build an optimized weekly schedule from this user's data:
@@ -202,7 +306,7 @@ Rules:
 - Add study blocks for each class so the weekly total matches its study_hours. Give harder classes more spread-out sessions.
 - Place workouts and personal activities near their preferred day/time, moving them only to avoid overlaps.
 - Add a few goal blocks for high-priority goals, especially ones with close deadlines.
-- For each assignment and work task, add 1-3 one-time prep blocks before it's due: more time for high priority and closer due dates, overdue ones as soon as possible. Each must have "date" (YYYY-MM-DD, from ${today} to its due date, never after ${lastDay}), and "day" must be that date's weekday. Use category "study" for assignments (title like "Biology: Lab report") and "work" for work tasks.
+- For each assignment and work task, add 1-3 one-time prep blocks before it's due: more time for high priority and closer due dates, overdue ones as soon as possible. Each must have "date" (YYYY-MM-DD, from ${today} to its due date, never after ${lastDay}), "day" must be that date's weekday, and "for" must be the item's ref (like "A1" or "T1"). Use category "study" for assignments (title like "Biology: Lab report") and "work" for work tasks.
 - Every other block repeats weekly and has no "date".
 - One-time blocks must not overlap the recurring blocks on their day.
 - No overlapping blocks. Keep everything between 07:00 and 23:59. Leave breaks for meals and rest.
@@ -210,42 +314,39 @@ Rules:
 Reply with ONLY a JSON object, no other text, in this exact shape:
 {"summary": "2-3 sentences explaining the main changes",
  "blocks": [{"day": "Monday", "start": "09:00", "end": "10:30", "title": "...", "category": "class"},
-            {"day": "Thursday", "start": "16:00", "end": "17:00", "title": "...", "category": "study", "date": "YYYY-MM-DD"}]}
+            {"day": "Thursday", "start": "16:00", "end": "17:00", "title": "...", "category": "study", "date": "YYYY-MM-DD", "for": "A1"}]}
 day must be one of ${days.join(", ")}. start/end are 24-hour HH:MM. category must be one of ${categories.join(", ")}.`;
 
-  const aiResponse = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: Deno.env.get("OPENROUTER_MODEL") ?? "anthropic/claude-sonnet-5.5",
-      messages: [{ role: "user", content: prompt }],
-      response_format: { type: "json_object" },
-    }),
-  });
+  const ctx: PlanContext = { today, lastDay, targets, blocked };
 
-  if (!aiResponse.ok) {
-    return json({ error: `AI request failed: ${await aiResponse.text()}` }, 502);
+  // Ask once; if the answer is unreadable, empty, or breaks too many rules, ask once more
+  // (time permitting) and keep whichever answer lost fewer blocks.
+  let best: Attempt | null = null;
+  let unreadable = false;
+  for (let tries = 0; tries < 2; tries++) {
+    if (tries > 0 && Date.now() - started > retryCutoffMs) break;
+
+    const reply = await askAi(apiKey, prompt);
+    if (reply.failed) return json({ error: reply.failed }, 502);
+    if (!reply.plan) {
+      unreadable = true;
+      continue;
+    }
+
+    const { blocks, dropped } = checkBlocks(reply.plan.blocks, ctx);
+    const droppedTotal = Object.values(dropped).reduce((sum, n) => sum + n, 0);
+    const attempt = { summary: String(reply.plan.summary ?? ""), blocks, dropped, droppedTotal };
+    if (blocks.length && (!best || droppedTotal < best.droppedTotal)) best = attempt;
+
+    if (best && best.droppedTotal <= (best.blocks.length + best.droppedTotal) * maxDropShare) break;
   }
 
-  const completion = await aiResponse.json();
-  const content: string = completion.choices?.[0]?.message?.content ?? "";
-
-  // Some models wrap JSON in ```json fences, so grab the outermost object.
-  let plan;
-  try {
-    plan = JSON.parse(content.slice(content.indexOf("{"), content.lastIndexOf("}") + 1));
-  } catch {
-    return json({ error: "The AI didn't return a readable schedule. Try again." }, 502);
+  if (!best) {
+    const error = unreadable
+      ? "The AI didn't return a readable schedule. Try again."
+      : "The AI returned an empty schedule. Try again.";
+    return json({ error }, 502);
   }
 
-  // Weekly classes and work shifts are fixed by the user; anything else the AI placed in a
-  // blocked time (including one-time work-task prep) is dropped.
-  const blocks = cleanBlocks(plan.blocks, today, lastDay).filter(
-    (b) =>
-      (!b.date && (b.category === "class" || b.category === "work")) ||
-      !blocked.some((r) => r.day === b.day && toHours(b.start) < r.end && toHours(b.end) > r.start),
-  );
-  if (!blocks.length) return json({ error: "The AI returned an empty schedule. Try again." }, 502);
-
-  return json({ summary: String(plan.summary ?? ""), blocks });
+  return json({ summary: best.summary, blocks: best.blocks, dropped: best.dropped });
 });
