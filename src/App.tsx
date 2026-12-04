@@ -12,6 +12,7 @@ import { WorkoutPage } from "@/pages/WorkoutPage";
 import { PersonalPage } from "@/pages/PersonalPage";
 import { GoalsPage } from "@/pages/GoalsPage";
 import { SchedulePage } from "@/pages/SchedulePage";
+import { NotFoundPage } from "@/pages/NotFoundPage";
 
 
 function CurrentPage({ pathname }: { pathname: string }) {
@@ -36,8 +37,10 @@ function CurrentPage({ pathname }: { pathname: string }) {
       return <GoalsPage />;
     case "/schedule":
       return <SchedulePage />;
-    default:
+    case "/":
       return <HomePage />;
+    default:
+      return <NotFoundPage />;
   }
 }
 

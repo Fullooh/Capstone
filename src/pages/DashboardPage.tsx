@@ -74,17 +74,6 @@ export function DashboardPage() {
     };
   }, []);
 
-  async function handleLogout() {
-    const { error } = await supabase.auth.signOut();
-
-    if (error) {
-      console.error("Unable to log out:", error.message);
-      return;
-    }
-
-    navigate("/login");
-  }
-
   if (checkingSession || !session) {
     return (
       <main className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
@@ -120,20 +109,11 @@ export function DashboardPage() {
             </div>
           </Link>
 
-          <div className="flex items-center gap-3">
-            <div className="hidden text-right sm:block">
-              <p className="text-sm font-medium">{email}</p>
-              <p className="text-xs text-muted-foreground">
-                Your personal workspace
-              </p>
-            </div>
-
-            <button
-              onClick={handleLogout}
-              className="rounded-lg border bg-background px-4 py-2 text-sm font-medium transition-colors hover:bg-accent"
-            >
-              Log out
-            </button>
+          <div className="hidden text-right sm:block">
+            <p className="text-sm font-medium">{email}</p>
+            <p className="text-xs text-muted-foreground">
+              Your personal workspace
+            </p>
           </div>
         </header>
 
