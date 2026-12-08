@@ -61,6 +61,8 @@ type PlanContext = {
   lastDay: string;
   targets: Map<string, PrepTarget>;
   blocked: BlockedRange[];
+  // Lowercased names of weekly personal activities with a set time: fixed like classes.
+  fixedPersonal: Set<string>;
 };
 
 // Date math on "YYYY-MM-DD" keys in UTC, so the server's own time zone never matters.
@@ -151,7 +153,11 @@ function checkBlocks(raw: unknown, ctx: PlanContext): { blocks: Block[]; dropped
       block[target.field] = target.id;
     }
 
-    const fixed = !block.date && (block.category === "class" || block.category === "work");
+    const fixed =
+      !block.date &&
+      (block.category === "class" ||
+        block.category === "work" ||
+        (block.category === "personal" && ctx.fixedPersonal.has(block.title.trim().toLowerCase())));
     const inBlockedTime = ctx.blocked.some(
       (r) => r.day === block.day && toHours(block.start) < r.end && toHours(block.end) > r.start,
     );
@@ -216,8 +222,8 @@ Deno.serve(async (req) => {
   const [classes, work, workouts, personal, goals, blockedRows, assignments, workTasks] = await Promise.all([
     supabase.from("subjects").select("name, difficulty, study_hours, class_days, start_time, end_time"),
     supabase.from("work_info").select("job, work_days, start_time, end_time, priority"),
-    supabase.from("workouts").select("workout_type, preferred_day, preferred_time"),
-    supabase.from("personal_activities").select("activity, day, time"),
+    supabase.from("workouts").select("workout_type, preferred_day, preferred_time, end_time"),
+    supabase.from("personal_activities").select("activity, day, time, end_time, date, recurring"),
     supabase.from("goals").select("goal, priority, deadline, progress").lt("progress", 100), // skip completed goals
     supabase.from("blocked_times").select("day, hour"),
     // Unfinished assignments / work tasks due soon (or recently overdue), with their class / job name.
@@ -265,7 +271,13 @@ Deno.serve(async (req) => {
     classes: classes.data,
     work: work.data,
     workouts: workouts.data,
-    personal_activities: personal.data,
+    // Weekly activities repeat; one-time ones in the plan window are fixed dates to plan around.
+    personal_activities: (personal.data ?? [])
+      .filter((p) => p.recurring !== false)
+      .map(({ activity, day, time, end_time }) => ({ activity, day, time, end_time })),
+    one_time_activities: (personal.data ?? [])
+      .filter((p) => p.recurring === false && p.date && p.date >= today && p.date <= lastDay)
+      .map((p) => ({ activity: p.activity, date: `${weekdayOf(p.date)} ${p.date}`, time: p.time, end_time: p.end_time })),
     goals: goals.data,
     assignments: (assignments.data ?? []).map((a, i) => {
       const ref = `A${i + 1}`;
@@ -304,12 +316,15 @@ Rules:
 - Never put study, goal, workout or personal blocks inside a blocked time. Move them to free time instead.
 - Classes and work shifts are fixed: keep their days and times exactly.
 - Add study blocks for each class so the weekly total matches its study_hours. Give harder classes more spread-out sessions.
-- Place workouts and personal activities near their preferred day/time, moving them only to avoid overlaps.
+- Personal activities with a day and time are fixed too: keep their days and times exactly, and use the activity name as the block title. Ones without a time can go at a sensible time on their day.
+- Place workouts near their preferred day/time, moving them only to avoid overlaps. When one has an end_time, keep that length (end_time minus its start time); otherwise pick a sensible length.
+- Blocks can't cross midnight. If an activity's end_time is earlier than its start time, it runs past midnight: end its block at 23:59 (that's expected, not a conflict).
+- one_time_activities happen once, on their date; the app shows them itself, so don't add blocks for them. Don't put one-time prep blocks at those times on those dates.
 - Add a few goal blocks for high-priority goals, especially ones with close deadlines.
 - For each assignment and work task, add 1-3 one-time prep blocks before it's due: more time for high priority and closer due dates, overdue ones as soon as possible. Each must have "date" (YYYY-MM-DD, from ${today} to its due date, never after ${lastDay}), "day" must be that date's weekday, and "for" must be the item's ref (like "A1" or "T1"). Use category "study" for assignments (title like "Biology: Lab report") and "work" for work tasks.
 - Every other block repeats weekly and has no "date".
 - One-time blocks must not overlap the recurring blocks on their day.
-- No overlapping blocks. Keep everything between 07:00 and 23:59. Leave breaks for meals and rest.
+- No overlapping blocks. Keep everything between 07:00 and 23:59 (fixed blocks keep their own times). Leave breaks for meals and rest.
 
 Reply with ONLY a JSON object, no other text, in this exact shape:
 {"summary": "2-3 sentences explaining the main changes",
@@ -317,7 +332,12 @@ Reply with ONLY a JSON object, no other text, in this exact shape:
             {"day": "Thursday", "start": "16:00", "end": "17:00", "title": "...", "category": "study", "date": "YYYY-MM-DD", "for": "A1"}]}
 day must be one of ${days.join(", ")}. start/end are 24-hour HH:MM. category must be one of ${categories.join(", ")}.`;
 
-  const ctx: PlanContext = { today, lastDay, targets, blocked };
+  const fixedPersonal = new Set(
+    (personal.data ?? [])
+      .filter((p) => p.recurring !== false && p.day && p.time)
+      .map((p) => String(p.activity).trim().toLowerCase()),
+  );
+  const ctx: PlanContext = { today, lastDay, targets, blocked, fixedPersonal };
 
   // Ask once; if the answer is unreadable, empty, or breaks too many rules, ask once more
   // (time permitting) and keep whichever answer lost fewer blocks.

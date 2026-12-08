@@ -19,6 +19,10 @@ export type ScheduleItem = {
   dayText: string | null;
   start: number | null; // hours since midnight, e.g. 13.5 = 1:30 PM
   end: number | null;
+  // Real times, e.g. "10:00 PM – 1:00 AM", for blocks cut off at the edges of the grid.
+  timeLabel?: string;
+  // One-time items (YYYY-MM-DD) show only on that date; without it they repeat weekly.
+  date?: string | null;
 };
 
 export type PlacedItem = ScheduleItem & {

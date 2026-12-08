@@ -5,6 +5,7 @@ import { supabase } from "@/lib/supabase";
 import { Link, navigate } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { oldText, useSyncedList, type SyncedListOptions } from "@/lib/synced-list";
+import { addDays, days, toDateKey } from "@/lib/schedule";
 
 type Section = "activities" | "diary";
 
@@ -13,8 +14,47 @@ type PersonalActivity = {
   activity: string;
   day: string | null;
   time: string | null;
+  end_time: string | null;
+  date: string | null; // day picked in the form (YYYY-MM-DD); null on activities made before it existed
+  recurring: boolean; // true = every week on `day`, false = only on `date`
   notes: string | null;
 };
+
+// Select value meaning "keep this older activity's typed-in days" (e.g. "Mon-Fri").
+const KEEP_DAY = "keep";
+// Select value for activities that happen every day. Saved as this `day` text, which the
+// Schedule page reads as all 7 days.
+const DAILY = "daily";
+const DAILY_TEXT = "Every day";
+
+// "Saturday" -> "Every Saturday"; "Every day" stays as it is.
+function everyLabel(day: string) {
+  return /^every\b/i.test(day) ? day : `Every ${day}`;
+}
+
+// "YYYY-MM-DD" -> "Monday"
+function weekdayOf(key: string) {
+  return days[(new Date(`${key}T00:00:00`).getDay() + 6) % 7];
+}
+
+// "YYYY-MM-DD" -> "Sat, Dec 13"
+function shortDate(key: string) {
+  return new Date(`${key}T00:00:00`).toLocaleDateString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+  });
+}
+
+// Today and the 6 days after it, for the Day picker.
+function upcomingDays() {
+  const today = new Date();
+  return Array.from({ length: 7 }, (_, i) => {
+    const key = toDateKey(addDays(today, i));
+    const suffix = i === 0 ? " (today)" : i === 1 ? " (tomorrow)" : "";
+    return { key, label: `${shortDate(key)}${suffix}` };
+  });
+}
 
 type DiaryEntry = {
   id: string;
@@ -84,6 +124,11 @@ export function PersonalPage() {
   const [savingActivity, setSavingActivity] = useState(false);
   const [deletingActivityId, setDeletingActivityId] = useState<number | null>(null);
   const [editingActivityId, setEditingActivityId] = useState<number | null>(null);
+  // Day picker ("" = no day, a date key, or KEEP_DAY) and the Repeats checkbox.
+  const [activityDate, setActivityDate] = useState("");
+  const [activityRecurring, setActivityRecurring] = useState(true);
+  // Typed-in days of the older activity being edited, offered as the KEEP_DAY option.
+  const [keepDay, setKeepDay] = useState<string | null>(null);
   const [editingDiaryId, setEditingDiaryId] = useState<string | null>(null);
 
   const [diaryForm, setDiaryForm] = useState({
@@ -96,7 +141,7 @@ export function PersonalPage() {
   async function loadActivities() {
     const { data, error } = await supabase
       .from("personal_activities")
-      .select("id, activity, day, time, notes")
+      .select("id, activity, day, time, end_time, date, recurring, notes")
       .order("created_at", { ascending: true });
 
     if (error) {
@@ -153,6 +198,9 @@ export function PersonalPage() {
   function resetActivityForm(form: HTMLFormElement) {
     form.reset();
     setEditingActivityId(null);
+    setActivityDate("");
+    setActivityRecurring(true);
+    setKeepDay(null);
   }
 
   // Add or update a personal activity.
@@ -168,10 +216,24 @@ export function PersonalPage() {
       return;
     }
 
+    // A picked date also sets `day` (its weekday), which weekly repeats use. KEEP_DAY leaves an
+    // older activity's typed-in days (like "Mon-Fri") as they were.
+    const keeping = activityDate === KEEP_DAY;
+    const daily = activityDate === DAILY;
+    const date = keeping || daily ? null : activityDate || null;
+
+    if (!activityRecurring && !date) {
+      toast.error("Pick a day for a one-time activity");
+      return;
+    }
+
     const activityData = {
       activity,
-      day: textOrNull(formData.get("day")),
+      day: daily ? DAILY_TEXT : keeping ? keepDay : date ? weekdayOf(date) : null,
+      date,
+      recurring: daily || activityRecurring,
       time: textOrNull(formData.get("time")),
+      end_time: textOrNull(formData.get("end_time")),
       notes: textOrNull(formData.get("notes")),
     };
 
@@ -220,11 +282,30 @@ export function PersonalPage() {
     (form.elements.namedItem("activity") as HTMLInputElement).value =
       activity.activity;
 
-    (form.elements.namedItem("day") as HTMLInputElement).value =
-      activity.day ?? "";
+    setActivityRecurring(activity.recurring);
+    if (activity.date) {
+      setKeepDay(null);
+      setActivityDate(
+        activity.recurring
+          ? // A weekly activity can move to this week's date for the same weekday.
+            (upcomingDays().find((d) => weekdayOf(d.key) === weekdayOf(activity.date!))?.key ??
+              activity.date)
+          : activity.date,
+      );
+    } else if (activity.day === DAILY_TEXT) {
+      setKeepDay(null);
+      setActivityDate(DAILY);
+    } else {
+      // Older activity with typed-in days: keep them unless a new day is picked.
+      setKeepDay(activity.day);
+      setActivityDate(activity.day ? KEEP_DAY : "");
+    }
 
     (form.elements.namedItem("time") as HTMLInputElement).value =
       activity.time ?? "";
+
+    (form.elements.namedItem("end_time") as HTMLInputElement).value =
+      activity.end_time ?? "";
 
     (form.elements.namedItem("notes") as HTMLTextAreaElement).value =
       activity.notes ?? "";
@@ -572,20 +653,41 @@ export function PersonalPage() {
                     />
                   </label>
 
-                  <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="grid gap-4 sm:grid-cols-3">
                     <label className="block text-sm font-medium">
                       Day
 
-                      <input
-                        name="day"
-                        type="text"
-                        placeholder="e.g. Saturday or Mon-Fri"
+                      <select
+                        value={activityDate}
+                        onChange={(event) => {
+                          setActivityDate(event.target.value);
+                          // Every day always repeats.
+                          if (event.target.value === DAILY) setActivityRecurring(true);
+                        }}
                         className="mt-2 w-full rounded-lg border bg-background px-3 py-2.5 font-normal outline-none focus:ring-2 focus:ring-primary"
-                      />
+                      >
+                        <option value="">No day</option>
+                        <option value={DAILY}>Every day</option>
+                        {keepDay && (
+                          <option value={KEEP_DAY}>{everyLabel(keepDay)} (current)</option>
+                        )}
+                        {/* A one-time date outside the coming week (when editing) stays selectable. */}
+                        {activityDate &&
+                          activityDate !== KEEP_DAY &&
+                          activityDate !== DAILY &&
+                          !upcomingDays().some((d) => d.key === activityDate) && (
+                            <option value={activityDate}>{shortDate(activityDate)}</option>
+                          )}
+                        {upcomingDays().map((d) => (
+                          <option key={d.key} value={d.key}>
+                            {d.label}
+                          </option>
+                        ))}
+                      </select>
                     </label>
 
                     <label className="block text-sm font-medium">
-                      Time
+                      Start Time
 
                       <input
                         name="time"
@@ -593,7 +695,39 @@ export function PersonalPage() {
                         className="mt-2 w-full rounded-lg border bg-background px-3 py-2.5 font-normal outline-none focus:ring-2 focus:ring-primary"
                       />
                     </label>
+
+                    <label className="block text-sm font-medium">
+                      End Time
+
+                      <input
+                        name="end_time"
+                        type="time"
+                        className="mt-2 w-full rounded-lg border bg-background px-3 py-2.5 font-normal outline-none focus:ring-2 focus:ring-primary"
+                      />
+                    </label>
                   </div>
+
+                  <label className="flex items-start gap-3 text-sm font-medium">
+                    <input
+                      type="checkbox"
+                      checked={activityRecurring}
+                      onChange={(event) => setActivityRecurring(event.target.checked)}
+                      disabled={activityDate === DAILY}
+                      className="mt-0.5 h-4 w-4 accent-primary disabled:opacity-60"
+                    />
+                    <span>
+                      Repeats every week
+                      <span className="block font-normal text-muted-foreground">
+                        {activityDate === DAILY
+                          ? "Shows every day on your Schedule."
+                          : activityRecurring
+                          ? activityDate && activityDate !== KEEP_DAY
+                            ? `Shows every ${weekdayOf(activityDate)} on your Schedule.`
+                            : "Shows every week on your Schedule."
+                          : "One-time: shows only on the day you picked."}
+                      </span>
+                    </span>
+                  </label>
 
                   <label className="block text-sm font-medium">
                     Notes
@@ -618,8 +752,7 @@ export function PersonalPage() {
                             "activity-form",
                           ) as HTMLFormElement | null;
 
-                          form?.reset();
-                          setEditingActivityId(null);
+                          if (form) resetActivityForm(form);
                         }}
                       >
                         Cancel
@@ -688,15 +821,23 @@ export function PersonalPage() {
                               </h4>
 
                               <div className="mt-2 flex flex-wrap gap-2">
-                                {item.day && (
+                                {!item.recurring && item.date ? (
                                   <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700">
-                                    📅 {item.day}
+                                    📅 {shortDate(item.date)} · One-time
+                                    {item.date < toDateKey(new Date()) && " (past)"}
                                   </span>
+                                ) : (
+                                  item.day && (
+                                    <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-700">
+                                      📅 {everyLabel(item.day)}
+                                    </span>
+                                  )
                                 )}
 
                                 {item.time && (
                                   <span className="rounded-full bg-pink-50 px-2.5 py-1 text-xs font-medium text-pink-700">
                                     🕒 {formatTime(item.time)}
+                                    {item.end_time && ` – ${formatTime(item.end_time)}`}
                                   </span>
                                 )}
 

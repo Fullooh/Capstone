@@ -160,9 +160,9 @@ Every table has Row Level Security turned on, so each user can only read and wri
 | `work_info` | Work | `job`, `work_days`, `start_time`, `end_time`, `priority`, `notes` |
 | `work_shifts` | Work → Hours Log | `job_id`, `date`, `hours`, `rate`, `notes` |
 | `work_tasks` | Work → Work Tasks | `job_id`, `title`, `due`, `priority`, `done` |
-| `workouts` | Workout | `workout_type`, `preferred_day`, `preferred_time`, `notes` |
+| `workouts` | Workout | `workout_type`, `preferred_day`, `preferred_time`, `end_time`, `notes` |
 | `workout_sessions` | Workout → Log | `date`, `workout`, `minutes`, `intensity`, `notes` |
-| `personal_activities` | Personal | `activity`, `day`, `time`, `notes` |
+| `personal_activities` | Personal | `activity`, `day`, `time`, `end_time`, `date`, `recurring` (false = one-time, only on `date`), `notes` |
 | `diary_entries` | Personal → Diary | `date`, `title`, `content` |
 | `goals` | Goals | `goal`, `priority`, `deadline`, `notes`, `progress` (0–100, where 100 means completed) |
 | `notes` | Notes | `title`, `category`, `body`, `pinned` (★ favorite) |

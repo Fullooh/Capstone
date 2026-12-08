@@ -7,7 +7,10 @@
 -- migrations/2026-10-29_saved_schedules.sql (the saved AI schedule),
 -- and migrations/2026-11-11_browser_data_tables.sql (work_shifts, work_tasks, workout_sessions,
 -- assignments, flashcards, class_notes, diary_entries: data that used to be browser-only),
--- and migrations/2026-11-18_goal_progress_and_pinned_notes.sql (goals.progress, notes.pinned).
+-- and migrations/2026-11-18_goal_progress_and_pinned_notes.sql (goals.progress, notes.pinned),
+-- and migrations/2026-12-07_drop_unused_quiz_tables.sql (removes dashboard-only quiz tables),
+-- and migrations/2026-12-08_activity_and_workout_end_times.sql (end_time on workouts and personal_activities),
+-- and migrations/2026-12-08_personal_activity_dates.sql (personal_activities.date and .recurring).
 
 
 -- PROFILES: first/last name from the Signup page
@@ -104,6 +107,7 @@ create table public.workouts (
   workout_type text not null,
   preferred_day text,
   preferred_time time,
+  end_time time, -- added 2026-12-08
   notes text,
   created_at timestamptz not null default now()
 );
@@ -115,6 +119,9 @@ create table public.personal_activities (
   activity text not null,
   day text,
   time time,
+  end_time time, -- added 2026-12-08
+  date date, -- the day picked in the form (added 2026-12-08)
+  recurring boolean not null default true, -- false = only on `date` (added 2026-12-08)
   notes text,
   created_at timestamptz not null default now()
 );

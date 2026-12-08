@@ -62,7 +62,7 @@ export function WorkoutPage() {
   async function loadWorkouts() {
     const { data, error } = await supabase
       .from("workouts")
-      .select("id, workout_type, preferred_day, preferred_time, notes")
+      .select("id, workout_type, preferred_day, preferred_time, end_time, notes")
       .order("created_at", { ascending: true });
 
     if (error) {

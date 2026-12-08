@@ -18,8 +18,10 @@ import {
 
 const startHour = 7;
 const endHour = 24;
+// The grid always shows at least from here, even when nothing is scheduled this early.
+const dayViewStart = 8;
 const slotHeight = 60;
-// Workouts and personal activities (and classes without an end time) only have a start time, so give them this length.
+// Items saved without an end time (end times are optional) get this length.
 const defaultLengthHours = 1;
 
 const sourceStyles: Record<Source, { label: string; className: string; href: string }> = {
@@ -31,7 +33,18 @@ const sourceStyles: Record<Source, { label: string; className: string; href: str
   goal: { label: "Goal", className: "border-violet-300 bg-violet-50 text-violet-900", href: "/goals" },
 };
 
-const gridColumns = { gridTemplateColumns: "72px repeat(7, minmax(0, 1fr))" };
+// Colors a personal activity can have. Each activity starts on its own color (in order) and
+// the user can pick another. Kept apart from the other categories' colors.
+const personalPalette = [
+  { name: "Pink", block: "border-pink-300 bg-pink-50 text-pink-900", swatch: "bg-pink-400" },
+  { name: "Orange", block: "border-orange-300 bg-orange-50 text-orange-900", swatch: "bg-orange-400" },
+  { name: "Teal", block: "border-teal-300 bg-teal-50 text-teal-900", swatch: "bg-teal-400" },
+  { name: "Lime", block: "border-lime-400 bg-lime-50 text-lime-900", swatch: "bg-lime-400" },
+  { name: "Rose", block: "border-rose-300 bg-rose-100 text-rose-900", swatch: "bg-rose-500" },
+  { name: "Slate", block: "border-slate-300 bg-slate-100 text-slate-900", swatch: "bg-slate-500" },
+];
+
+const gridColumns ={ gridTemplateColumns: "72px repeat(7, minmax(0, 1fr))" };
 
 // What the optimize-schedule Edge Function returns. A block with `date` (YYYY-MM-DD) is
 // one-time prep for the assignment or work task in `assignment_id` / `work_task_id`;
@@ -97,6 +110,9 @@ export function SchedulePage() {
   // Greyed-out hours as "dayIndex-hour" keys, e.g. "0-22" = Monday 10 PM.
   const [blocked, setBlocked] = useState<Set<string>>(new Set());
   const [blocking, setBlocking] = useState(false);
+  // Colors the user picked for personal activities: item key ("personal-12") -> index into
+  // personalPalette. Only kept while the page is open.
+  const [personalPicks, setPersonalPicks] = useState<Record<string, number>>({});
   // While dragging in block mode: true = greying out, false = clearing, null = not dragging.
   const paint = useRef<boolean | null>(null);
 
@@ -105,8 +121,12 @@ export function SchedulePage() {
     const [classes, work, workouts, personal, goals, blockedRows, saved, openAssignments, openTasks] = await Promise.all([
       supabase.from("subjects").select("id, name, class_days, start_time, end_time, study_hours"),
       supabase.from("work_info").select("id, job, work_days, start_time, end_time"),
-      supabase.from("workouts").select("id, workout_type, preferred_day, preferred_time"),
-      supabase.from("personal_activities").select("id, activity, day, time"),
+      supabase.from("workouts").select("id, workout_type, preferred_day, preferred_time, end_time"),
+      // Ordered so each activity keeps the same default color.
+      supabase
+        .from("personal_activities")
+        .select("id, activity, day, time, end_time, date, recurring")
+        .order("id"),
       supabase.from("goals").select("id, goal, priority, deadline").not("deadline", "is", null),
       supabase.from("blocked_times").select("day, hour"),
       supabase.from("saved_schedules").select("summary, blocks").maybeSingle(),
@@ -170,15 +190,16 @@ export function SchedulePage() {
         source: "workout" as const,
         dayText: row.preferred_day,
         start: toHours(row.preferred_time),
-        end: null,
+        end: toHours(row.end_time),
       })),
       ...(personal.data ?? []).map((row) => ({
         key: `personal-${row.id}`,
         title: row.activity,
         source: "personal" as const,
         dayText: row.day,
+        date: row.recurring ? null : row.date,
         start: toHours(row.time),
-        end: null,
+        end: toHours(row.end_time),
       })),
     ]);
     setLoading(false);
@@ -294,6 +315,14 @@ export function SchedulePage() {
   const unplaced: { item: ScheduleItem; reason: string }[] = [];
 
   if (showAi && aiPlan) {
+    // Weekly personal activities with a set time, by name. AI blocks can't cross midnight,
+    // so an activity that runs later comes back ending at 11:59 PM; its label shows the real end.
+    const timedPersonal = new Map(
+      items
+        .filter((item) => item.source === "personal" && !item.date && item.start !== null)
+        .map((item) => [item.title.trim().toLowerCase(), item]),
+    );
+
     aiPlan.blocks.forEach((block, i) => {
       // Prep for a day that's already gone, or for work that's done (or deleted), is no longer useful.
       if (block.date && block.date < todayKey) return;
@@ -305,6 +334,15 @@ export function SchedulePage() {
       const start = toHours(block.start)!;
       const end = toHours(block.end)!;
       if (d === -1) return;
+
+      // The AI kept this personal activity at its own start time: show its real times.
+      const activity =
+        block.category === "personal" ? timedPersonal.get(block.title.trim().toLowerCase()) : undefined;
+      const timeLabel =
+        activity && activity.start === start
+          ? `${formatTime(start)} – ${formatTime(activity.end ?? start + defaultLengthHours)}`
+          : `${formatTime(start)} – ${formatTime(end)}`;
+
       byDay[d].push({
         key: `ai-${i}`,
         title: block.title,
@@ -312,19 +350,26 @@ export function SchedulePage() {
         dayText: block.day,
         start: Math.max(start, startHour),
         end: Math.min(end, endHour),
+        timeLabel,
       });
     });
   }
 
-  for (const item of showAi ? [] : items) {
-    const dayIndexes = parseDays(item.dayText);
+  // The AI plan is weekly, so one-time activities (with a date) are drawn on top of it.
+  for (const item of showAi ? items.filter((item) => item.date) : items) {
+    // A one-time activity only shows in the week that contains its date.
+    if (item.date && !weekKeys.includes(item.date)) continue;
+    const dayIndexes = item.date ? [weekKeys.indexOf(item.date)] : parseDays(item.dayText);
     if (!item.dayText) unplaced.push({ item, reason: "No day set" });
     else if (dayIndexes.length === 0)
       unplaced.push({ item, reason: `Couldn't read the day "${item.dayText}"` });
     else if (item.start === null) unplaced.push({ item, reason: "No time set" });
     else {
       // An end at or before the start (e.g. a night shift) runs to the end of the grid.
-      let end = item.end ?? item.start + defaultLengthHours;
+      const realEnd = item.end ?? item.start + defaultLengthHours;
+      // The label keeps the real times even when the block is cut off at the end of the grid.
+      const timeLabel = `${formatTime(item.start)} – ${formatTime(realEnd)}`;
+      let end = realEnd;
       if (end <= item.start) end = endHour;
       const start = Math.max(item.start, startHour);
       end = Math.min(end, endHour);
@@ -333,17 +378,38 @@ export function SchedulePage() {
         unplaced.push({ item, reason: `Before ${formatTime(startHour)}` });
         continue;
       }
-      dayIndexes.forEach((d) => byDay[d].push({ ...item, start, end }));
+      dayIndexes.forEach((d) => byDay[d].push({ ...item, start, end, timeLabel }));
     }
   }
 
   const placedByDay = byDay.map(layoutDay);
 
-  // Only show the hours from the earliest item to the latest one. In block mode (or with
-  // nothing scheduled) show the full day so any hour can be greyed out.
+  // Each personal activity's color: the one the user picked, or its own default in order.
+  const personalActivities = items
+    .filter((item) => item.source === "personal")
+    .map((item, i) => ({ item, color: personalPicks[item.key] ?? i % personalPalette.length }));
+  const personalColorByKey = new Map(personalActivities.map(({ item, color }) => [item.key, color]));
+  const personalColorByTitle = new Map(
+    personalActivities.map(({ item, color }) => [item.title.trim().toLowerCase(), color]),
+  );
+
+  // Personal blocks use their activity's color. AI plan blocks aren't tied to a row, so
+  // they're matched by title; anything unmatched keeps the default Personal pink.
+  function blockClass(item: ScheduleItem) {
+    if (item.source !== "personal") return sourceStyles[item.source].className;
+    const color =
+      personalColorByKey.get(item.key) ?? personalColorByTitle.get(item.title.trim().toLowerCase());
+    return color === undefined ? sourceStyles.personal.className : personalPalette[color].block;
+  }
+
+  // Show from 8 AM (or the earliest item, if sooner) to the latest item, so free morning
+  // time is visible. In block mode (or with nothing scheduled) show the full day so any
+  // hour can be greyed out.
   const placed = byDay.flat();
   const viewStart =
-    blocking || placed.length === 0 ? startHour : Math.floor(Math.min(...placed.map((item) => item.start)));
+    blocking || placed.length === 0
+      ? startHour
+      : Math.min(dayViewStart, Math.floor(Math.min(...placed.map((item) => item.start))));
   const viewEnd =
     blocking || placed.length === 0 ? endHour : Math.ceil(Math.max(...placed.map((item) => item.end)));
   const hours = Array.from({ length: viewEnd - viewStart }, (_, index) => viewStart + index);
@@ -453,6 +519,30 @@ export function SchedulePage() {
           <span className="ml-1 text-sm font-medium">{weekLabel}</span>
         </div>
       </div>
+
+      {personalActivities.length > 0 && (
+        <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs print:hidden">
+          <span className="font-medium text-muted-foreground">Personal colors:</span>
+          {personalActivities.map(({ item, color }) => (
+            <span key={item.key} className="inline-flex items-center gap-1.5">
+              <span className={`rounded-md border px-2 py-0.5 font-medium ${personalPalette[color].block}`}>
+                {item.title}
+              </span>
+              {personalPalette.map((option, i) => (
+                <button
+                  key={option.name}
+                  type="button"
+                  onClick={() => setPersonalPicks((prev) => ({ ...prev, [item.key]: i }))}
+                  title={option.name}
+                  aria-label={`${option.name} for ${item.title}`}
+                  aria-pressed={i === color}
+                  className={`h-4 w-4 rounded-full ${option.swatch} ${i === color ? "ring-2 ring-gray-500 ring-offset-1" : "opacity-70 hover:opacity-100"}`}
+                />
+              ))}
+            </span>
+          ))}
+        </div>
+      )}
 
       {blocking && (
         <p className="mt-3 text-sm text-muted-foreground">
@@ -575,8 +665,8 @@ export function SchedulePage() {
                     <Link
                       key={item.key}
                       href={sourceStyles[item.source].href}
-                      title={`${item.title} · ${formatTime(item.start)} – ${formatTime(item.end)}`}
-                      className={`absolute overflow-hidden rounded-md border px-2 py-1 text-xs shadow-sm transition-shadow hover:shadow-md ${sourceStyles[item.source].className} ${blocking ? "pointer-events-none opacity-50" : ""}`}
+                      title={`${item.title} · ${item.timeLabel ?? `${formatTime(item.start)} – ${formatTime(item.end)}`}`}
+                      className={`absolute overflow-hidden rounded-md border px-2 py-1 text-xs shadow-sm transition-shadow hover:shadow-md ${blockClass(item)} ${blocking ? "pointer-events-none opacity-50" : ""}`}
                       style={{
                         top: (item.start - viewStart) * slotHeight + 1,
                         height: (item.end - item.start) * slotHeight - 2,
@@ -586,7 +676,7 @@ export function SchedulePage() {
                     >
                       <p className="font-semibold break-words">{item.title}</p>
                       <p className="opacity-80">
-                        {formatTime(item.start)} – {formatTime(item.end)}
+                        {item.timeLabel ?? `${formatTime(item.start)} – ${formatTime(item.end)}`}
                       </p>
                     </Link>
                   ))}
@@ -627,7 +717,7 @@ export function SchedulePage() {
               {unplaced.map(({ item, reason }) => (
                 <li key={item.key} className="flex flex-wrap items-center gap-2">
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-xs font-medium ${sourceStyles[item.source].className}`}
+                    className={`rounded-md border px-2 py-0.5 text-xs font-medium ${blockClass(item)}`}
                   >
                     {sourceStyles[item.source].label}
                   </span>

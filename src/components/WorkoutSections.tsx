@@ -12,6 +12,7 @@ export type Workout = {
   workout_type: string;
   preferred_day: string | null;
   preferred_time: string | null;
+  end_time: string | null;
   notes: string | null;
 };
 
@@ -125,6 +126,7 @@ export function RoutineSection({
       workout_type: workoutType,
       preferred_day: textOrNull(data.get("preferredDay")),
       preferred_time: textOrNull(data.get("preferredTime")),
+      end_time: textOrNull(data.get("endTime")),
       notes: textOrNull(data.get("notes")),
     };
 
@@ -197,7 +199,7 @@ export function RoutineSection({
           />
         </label>
 
-        <div className="grid gap-4 sm:grid-cols-2">
+        <div className="grid gap-4 sm:grid-cols-3">
           <label className="block text-sm font-medium">
             Days
             <input
@@ -208,11 +210,20 @@ export function RoutineSection({
             />
           </label>
           <label className="block text-sm font-medium">
-            Time
+            Start Time
             <input
               name="preferredTime"
               type="time"
               defaultValue={editing?.preferred_time?.slice(0, 5) ?? ""}
+              className={inputClass}
+            />
+          </label>
+          <label className="block text-sm font-medium">
+            End Time
+            <input
+              name="endTime"
+              type="time"
+              defaultValue={editing?.end_time?.slice(0, 5) ?? ""}
               className={inputClass}
             />
           </label>
@@ -276,6 +287,7 @@ export function RoutineSection({
                     {workout.preferred_time && (
                       <Chip className="bg-emerald-50 text-emerald-700">
                         🕒 {formatClock(workout.preferred_time)}
+                        {workout.end_time && ` – ${formatClock(workout.end_time)}`}
                       </Chip>
                     )}
                     {!workout.preferred_day && !workout.preferred_time && (
