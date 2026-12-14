@@ -5,16 +5,31 @@ import { useEffect, useState, type AnchorHTMLAttributes, type MouseEvent } from 
 
 const NAVIGATE_EVENT = "app:navigate";
 
+// Vite's base path ("/" in dev, "/Capstone/" on GitHub Pages), without the
+// trailing slash. App code uses root-relative paths like "/dashboard"; these
+// helpers add and strip the base so pages never need to know about it.
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, "");
+
+export function withBase(to: string) {
+  return to.startsWith("/") ? BASE + to : to;
+}
+
+function currentPath() {
+  const { pathname } = window.location;
+  const stripped = pathname.startsWith(BASE) ? pathname.slice(BASE.length) : pathname;
+  return stripped || "/";
+}
+
 export function navigate(to: string) {
-  window.history.pushState({}, "", to);
+  window.history.pushState({}, "", withBase(to));
   window.dispatchEvent(new Event(NAVIGATE_EVENT));
 }
 
 export function usePathname() {
-  const [pathname, setPathname] = useState(window.location.pathname);
+  const [pathname, setPathname] = useState(currentPath);
 
   useEffect(() => {
-    const update = () => setPathname(window.location.pathname);
+    const update = () => setPathname(currentPath());
     window.addEventListener("popstate", update);
     window.addEventListener(NAVIGATE_EVENT, update);
     return () => {
@@ -41,5 +56,5 @@ export function Link({ href, onClick, ...props }: LinkProps) {
     window.scrollTo(0, 0);
   }
 
-  return <a href={href} onClick={handleClick} {...props} />;
+  return <a href={withBase(href)} onClick={handleClick} {...props} />;
 }

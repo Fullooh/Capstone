@@ -4,7 +4,9 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 
 // https://vite.dev/config/
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  // GitHub Pages serves the site from /Capstone/; dev stays at the root.
+  base: command === 'build' ? '/Capstone/' : '/',
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {
@@ -14,4 +16,4 @@ export default defineConfig({
   server: {
     port: 3000,
   },
-})
+}))

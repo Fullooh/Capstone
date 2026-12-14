@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { toast } from "sonner";
 import { buttonVariants } from "@/components/ui/button";
-import { Link, navigate, usePathname } from "@/lib/router";
+import { Link, navigate, usePathname, withBase } from "@/lib/router";
 import { supabase } from "@/lib/supabase";
 
 // Shown under the top bar when signed in, so every section is one click away.
@@ -66,7 +66,7 @@ export function SiteHeader() {
               <Link href="/" className={buttonVariants({ variant: "ghost" })}>
                 Home
               </Link>
-              <a href="/#how-it-works" className={buttonVariants({ variant: "ghost" })}>
+              <a href={withBase("/#how-it-works")} className={buttonVariants({ variant: "ghost" })}>
                 How it Works
               </a>
               <Link href="/login" className={buttonVariants({ variant: "ghost" })}>
