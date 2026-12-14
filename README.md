@@ -133,7 +133,7 @@ To add a shadcn/ui component: `npx shadcn@latest add <component>`
 
 ## How the AI optimizer works
 
-1. The Schedule page calls the `optimize-schedule` function and sends today's date.
+1. The Schedule page calls the `optimize-schedule` function and sends today's date. Each user gets 3 runs in any 24 hours: the function logs each run in `optimize_runs` and answers 429 once the limit is reached. A run that fails doesn't count. The page shows how many runs are left.
 2. The function runs as the logged-in user, so it can only read that user's rows. It loads:
    - classes, jobs and shifts, workouts and personal activities
    - unfinished goals
@@ -168,6 +168,7 @@ Every table has Row Level Security turned on, so each user can only read and wri
 | `notes` | Notes | `title`, `category`, `body`, `pinned` (★ favorite) |
 | `blocked_times` | Schedule | `day`, `hour` (one row per blocked hour) |
 | `saved_schedules` | Schedule | `summary`, `blocks` (JSON; one row per user) |
+| `optimize_runs` | Schedule (AI limit) | `created_at`, one row per AI run. Users can only read their own rows; only the `optimize-schedule` function writes them |
 
 Allowed values:
 - `difficulty` and `priority`: `low`, `medium`, `high`

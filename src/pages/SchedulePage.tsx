@@ -23,6 +23,10 @@ const dayViewStart = 8;
 const slotHeight = 60;
 // Items saved without an end time (end times are optional) get this length.
 const defaultLengthHours = 1;
+// "Optimize with AI" runs allowed in any 24 hours. The optimize-schedule function enforces
+// it; this copy is only for showing how many are left.
+const optimizeLimit = 3;
+const dayMs = 24 * 60 * 60 * 1000;
 
 const sourceStyles: Record<Source, { label: string; className: string; href: string }> = {
   class: { label: "Class", className: "border-indigo-300 bg-indigo-50 text-indigo-900", href: "/school" },
@@ -102,6 +106,8 @@ export function SchedulePage() {
   const [aiPlan, setAiPlan] = useState<AiPlan | null>(null);
   const [showAi, setShowAi] = useState(false);
   const [optimizing, setOptimizing] = useState(false);
+  // When the user's recent AI optimizations ran (ms timestamps, oldest first). null = unknown.
+  const [optimizeRuns, setOptimizeRuns] = useState<number[] | null>(null);
   // True when aiPlan is the one stored in saved_schedules.
   const [planSaved, setPlanSaved] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -230,6 +236,16 @@ export function SchedulePage() {
     }
   }
 
+  // Loaded on its own so the page still works if the optimize_runs table isn't set up yet.
+  async function loadOptimizeRuns() {
+    const { data, error } = await supabase
+      .from("optimize_runs")
+      .select("created_at")
+      .gt("created_at", new Date(Date.now() - dayMs).toISOString())
+      .order("created_at");
+    setOptimizeRuns(error ? null : (data ?? []).map((row) => new Date(row.created_at).getTime()));
+  }
+
   // The Edge Function reads the user's data itself; it only needs today's local date
   // to plan one-time prep blocks before assignment / work task due dates.
   async function optimizeSchedule() {
@@ -238,6 +254,7 @@ export function SchedulePage() {
       body: { today: toDateKey(new Date()) },
     });
     setOptimizing(false);
+    loadOptimizeRuns();
 
     if (error || !data) {
       // The function's own error message is in the response body.
@@ -279,6 +296,7 @@ export function SchedulePage() {
         return;
       }
       loadSchedule();
+      loadOptimizeRuns();
     });
   }, []);
 
@@ -420,6 +438,12 @@ export function SchedulePage() {
     totals[item.source] = (totals[item.source] ?? 0) + (item.end - item.start);
   }
 
+  // Runs still inside the 24-hour window, and when the next one frees up once none are left.
+  const recentRuns = optimizeRuns?.filter((t) => t > now.getTime() - dayMs) ?? null;
+  const optimizesLeft = recentRuns ? Math.max(0, optimizeLimit - recentRuns.length) : null;
+  const nextOptimizeAt =
+    recentRuns && optimizesLeft === 0 ? new Date(recentRuns[recentRuns.length - optimizeLimit] + dayMs) : null;
+
   return (
     <main className="mx-auto max-w-[1600px] px-4 py-10 sm:px-6">
       <Link
@@ -457,9 +481,27 @@ export function SchedulePage() {
               {saving ? "Saving..." : planSaved ? "Saved" : "Save Schedule"}
             </Button>
           )}
-          <Button onClick={optimizeSchedule} disabled={optimizing || loading}>
-            {optimizing ? "Optimizing..." : aiPlan ? "Re-optimize" : "Optimize with AI"}
-          </Button>
+          <div className="flex flex-col items-center">
+            <Button onClick={optimizeSchedule} disabled={optimizing || loading || optimizesLeft === 0}>
+              {optimizing ? "Optimizing..." : aiPlan ? "Re-optimize" : "Optimize with AI"}
+            </Button>
+            {optimizesLeft !== null && (
+              <span
+                className={`mt-1 rounded-full border px-2 py-0.5 text-xs font-medium ${
+                  optimizesLeft === 0
+                    ? "border-red-200 bg-red-50 text-red-700"
+                    : optimizesLeft === 1
+                      ? "border-amber-200 bg-amber-50 text-amber-800"
+                      : "border-sky-200 bg-sky-50 text-sky-800"
+                }`}
+                title={`You can optimize with AI ${optimizeLimit} times in any 24 hours.`}
+              >
+                {optimizesLeft}/{optimizeLimit} tries left today
+                {nextOptimizeAt &&
+                  ` · next at ${nextOptimizeAt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`}
+              </span>
+            )}
+          </div>
           <Button onClick={() => window.print()} variant="outline">
             Print Schedule
           </Button>

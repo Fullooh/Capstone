@@ -10,7 +10,8 @@
 -- and migrations/2026-11-18_goal_progress_and_pinned_notes.sql (goals.progress, notes.pinned),
 -- and migrations/2026-12-07_drop_unused_quiz_tables.sql (removes dashboard-only quiz tables),
 -- and migrations/2026-12-08_activity_and_workout_end_times.sql (end_time on workouts and personal_activities),
--- and migrations/2026-12-08_personal_activity_dates.sql (personal_activities.date and .recurring).
+-- and migrations/2026-12-08_personal_activity_dates.sql (personal_activities.date and .recurring),
+-- and migrations/2026-12-14_optimize_daily_limit.sql (optimize_runs: 3 AI optimizations per 24 hours).
 
 
 -- PROFILES: first/last name from the Signup page

@@ -19,6 +19,8 @@ const maxDropShare = 0.25;
 // ...but only if the first answer came back quickly enough that two calls fit in the
 // Edge Function's time limit.
 const retryCutoffMs = 60_000;
+// Each user can optimize this many times in any 24 hours (see migrations/2026-12-14_optimize_daily_limit.sql).
+const dailyLimit = 3;
 
 // The page calls this straight from the browser, so CORS headers are needed.
 const corsHeaders = {
@@ -339,6 +341,31 @@ day must be one of ${days.join(", ")}. start/end are 24-hour HH:MM. category mus
   );
   const ctx: PlanContext = { today, lastDay, targets, blocked, fixedPersonal };
 
+  // Count this run against the daily limit right before the paid AI call. The log table is
+  // read-only to users, so this uses the service role key.
+  const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+  const { data: claimRows, error: claimError } = await admin.rpc("claim_optimize_run", {
+    p_user: userData.user.id,
+    p_limit: dailyLimit,
+  });
+  if (claimError) return json({ error: claimError.message }, 500);
+  const claim = claimRows?.[0] as { run_id: number | null; used: number; retry_at: string | null } | undefined;
+  if (!claim?.run_id) {
+    return json(
+      {
+        error: `You've used all ${dailyLimit} AI optimizations for the last 24 hours.`,
+        limit: dailyLimit,
+        remaining: 0,
+        retryAt: claim?.retry_at ?? null,
+      },
+      429,
+    );
+  }
+  const remaining = Math.max(0, dailyLimit - claim.used);
+  // A run that didn't produce a schedule shouldn't use up one of the user's tries.
+  const refund = (body: unknown, status: number) =>
+    admin.from("optimize_runs").delete().eq("id", claim.run_id).then(() => json(body, status));
+
   // Ask once; if the answer is unreadable, empty, or breaks too many rules, ask once more
   // (time permitting) and keep whichever answer lost fewer blocks.
   let best: Attempt | null = null;
@@ -347,7 +374,7 @@ day must be one of ${days.join(", ")}. start/end are 24-hour HH:MM. category mus
     if (tries > 0 && Date.now() - started > retryCutoffMs) break;
 
     const reply = await askAi(apiKey, prompt);
-    if (reply.failed) return json({ error: reply.failed }, 502);
+    if (reply.failed) return refund({ error: reply.failed }, 502);
     if (!reply.plan) {
       unreadable = true;
       continue;
@@ -365,8 +392,8 @@ day must be one of ${days.join(", ")}. start/end are 24-hour HH:MM. category mus
     const error = unreadable
       ? "The AI didn't return a readable schedule. Try again."
       : "The AI returned an empty schedule. Try again.";
-    return json({ error }, 502);
+    return refund({ error }, 502);
   }
 
-  return json({ summary: best.summary, blocks: best.blocks, dropped: best.dropped });
+  return json({ summary: best.summary, blocks: best.blocks, dropped: best.dropped, remaining, limit: dailyLimit });
 });
